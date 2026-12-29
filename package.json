@@ -1,0 +1,5 @@
+{ "name": "fitcore-app", "version": "1.0.0", "private": true,
+  "dependencies": {
+    "@capacitor/core": "^8", "@capacitor/android": "^8", "@capacitor/app": "^8", "@capacitor/local-notifications": "^8",
+    "@capacitor/filesystem": "^8", "@capacitor/share": "^8", "@capgo/background-geolocation": "^8", "@capacitor-mlkit/barcode-scanning": "^8" },
+  "devDependencies": { "@capacitor/cli": "^8" } }

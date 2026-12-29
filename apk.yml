@@ -1,0 +1,35 @@
+name: Sestavit APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Kontrola souboru aplikace
+        run: test -f www/index.html || { echo "::error::Chybí soubor www/index.html"; exit 1; }
+      - name: Stálý podpisový klíč (aby šla aplikace aktualizovat)
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=FitCore"
+            git config user.name github-actions
+            git config user.email actions@github.com
+            git add -f debug.keystore
+            git commit -m "Podpisový klíč"
+            git push
+          fi
+          mkdir -p ~/.android && cp debug.keystore ~/.android/debug.keystore
+      - run: npm install
+      - run: npx cap add android
+      - run: node prepare.js
+      - run: npx cap sync android
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: FitCore-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
