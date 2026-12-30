@@ -3971,5 +3971,195 @@ ensure();
   setInterval(checkScheduledNotifications, 30000);
 })();
 </script>
+<style>
+@media (min-width:1024px){
+  #app-shell{max-width:1280px!important;padding-left:220px}
+  nav{left:max(0px,calc(50% - 640px))!important;top:0;width:220px!important;transform:none!important;display:flex!important;flex-direction:column;border-top:0;border-right:1px solid #1e293b;padding:5rem .75rem!important}
+  nav .nav-btn{flex-direction:row!important;justify-content:flex-start!important;gap:.75rem;padding:.75rem 1rem!important}
+  nav .nav-btn span{font-size:14px}
+  #main-content{padding:1.5rem 2rem 6rem!important}
+  #main-content[data-tab=dashboard],#main-content[data-tab=nutrition],#main-content[data-tab=me],#main-content[data-tab=cardio]{column-count:2;column-gap:1.25rem}
+  #main-content[data-tab]>*{break-inside:avoid;margin:0 0 1.25rem!important}
+  #main-content[data-tab]>.grid{column-span:all}
+  #main-content[data-tab=workout]{max-width:860px;width:100%;margin:0 auto}
+  #rest-timer-bar{bottom:1rem!important;left:calc(50% + 110px)!important}
+  #modal-content{max-width:620px!important}
+}
+</style>
+<script>
+/* === FitCore: synchronizace přes Firebase a ovládání na PC === */
+/* MERGE-START */
+const fbSame = (a, b) => a === b || (!!a && !!b && typeof a === 'object' && typeof b === 'object' && Array.isArray(a) === Array.isArray(b)
+  && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => k in b && fbSame(a[k], b[k])));
+/* Třícestné sloučení: base = poslední společný stav, l = toto zařízení, r = cloud */
+function fbMerge(base, l, r, key) {
+  if (fbSame(l, r) || fbSame(r, base)) return l;
+  if (fbSame(l, base)) return r;
+  const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (Array.isArray(l) && Array.isArray(r)) {
+    const b = Array.isArray(base) ? base : [], all = [...l, ...r, ...b];
+    const idOf = key === 'weightLog' ? x => x.date : ['favFoods', 'protein', 'clean'].includes(key) ? x => x : x => x?.id;
+    if (!all.every(x => idOf(x) !== undefined)) return l;
+    const map = list => new Map(list.map(x => [idOf(x), x]));
+    const B = map(b), L = map(l), R = map(r), out = [];
+    new Set([...R.keys(), ...L.keys()].filter(k => !B.has(k)).concat([...L.keys(), ...R.keys()])).forEach(k => {
+      const x = L.get(k), y = R.get(k), o = B.get(k);
+      if (x !== undefined && y !== undefined) out.push(fbMerge(o, x, y));
+      else { const kept = x !== undefined ? x : y; if (o === undefined || !fbSame(kept, o)) out.push(kept); }
+    });
+    return out;
+  }
+  if (isObj(l) && isObj(r)) {
+    const out = {};
+    new Set([...Object.keys(l), ...Object.keys(r)]).forEach(k => {
+      const o = base?.[k], v = !(k in l) ? (o === undefined ? r[k] : undefined) : !(k in r) ? (o === undefined ? l[k] : undefined) : fbMerge(o, l[k], r[k], k);
+      if (v !== undefined) out[k] = v;
+    });
+    return out;
+  }
+  return l;
+}
+/* MERGE-END */
+(() => {
+const VER = '13.5.1', CFG = 'fitcore_fb';
+const LOCAL = ['cardioSim', 'activeTab', 'workoutSubTab', 'meSubTab', 'selectedMuscle', 'calendarYear', 'calendarMonth', 'selectedCalendarDate', 'catalogSearch', 'catalogMuscleFilter', 'foodSearch', 'restTimer', 'activeWorkout', 'notifSettings', 'notifFired', 'selectedCardioId', 'run'];
+let db, auth, user, meta, unsub, busy = false, again = false, timer, status = 'Nepřipojeno';
+const config = () => { try { return JSON.parse(localStorage.getItem(CFG)); } catch (e) { return null; } };
+const shared = () => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(state).filter(([k]) => !LOCAL.includes(k)))));
+
+/* Poslední společný stav se ukládá do IndexedDB, localStorage by nestačil */
+const idb = (mode, fn) => new Promise((ok, no) => {
+  const o = indexedDB.open('fitcore_sync', 1);
+  o.onupgradeneeded = () => o.result.createObjectStore('s');
+  o.onerror = () => no(o.error);
+  o.onsuccess = () => { const t = o.result.transaction('s', mode), q = fn(t.objectStore('s')); t.oncomplete = () => { o.result.close(); ok(q.result); }; t.onerror = () => no(t.error); };
+});
+const setStatus = s => { status = s; const el = document.getElementById('fb-status'); if (el) el.textContent = s; };
+const ref = () => db.collection('users').doc(user.uid);
+
+async function download(m) {
+  const docs = await Promise.all(Array.from({ length: m.n }, (_, i) => ref().collection('chunks').doc(`${m.rev}_${i}`).get({ source: 'server' })));
+  return JSON.parse(docs.map(d => d.data().d).join(''));
+}
+function apply(data) {
+  Object.keys(state).forEach(k => { if (!LOCAL.includes(k) && !(k in data)) delete state[k]; });
+  Object.assign(state, data);
+  baseSave();
+  if (!/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName)) render();
+}
+async function upload(data, expected) {
+  const text = JSON.stringify(data), rev = Date.now() + '-' + Math.random().toString(36).slice(2, 7), n = Math.ceil(text.length / 250000);
+  for (let i = 0; i < n; i++) await ref().collection('chunks').doc(`${rev}_${i}`).set({ d: text.slice(i * 250000, (i + 1) * 250000) });
+  const drop = (r, count) => Array.from({ length: count }, (_, i) => ref().collection('chunks').doc(`${r}_${i}`).delete().catch(() => {}));
+  let old;
+  try {
+    await db.runTransaction(async t => {
+      old = (await t.get(ref())).data();
+      if ((old?.rev || null) !== expected) throw new Error('conflict');
+      t.set(ref(), { rev, n, at: Date.now() });
+    });
+  } catch (e) { drop(rev, n); throw e; }
+  if (old) drop(old.rev, old.n);
+  return rev;
+}
+async function sync(mode) {
+  if (!user) return;
+  if (busy) { again = true; return; }
+  busy = true;
+  try {
+    let saved = await idb('readonly', s => s.get(user.uid));
+    const snap = await ref().get({ source: 'server' });
+    meta = snap.data() || null;
+    if (meta && !saved && !mode) return askFirst();
+    if (saved && meta?.rev === saved.rev && fbSame(shared(), saved.data)) return setStatus('Synchronizováno ' + new Date().toLocaleTimeString('cs-CZ'));
+    setStatus('Synchronizuji…');
+    const remote = !meta ? null : meta.rev === saved?.rev ? saved.data : await download(meta);
+    let next = shared();
+    if (remote) next = mode === 'cloud' ? { ...remote } : fbMerge(saved?.data || {}, next, remote);
+    if (next.workouts) next.workouts.sort((a, b) => b.date.localeCompare(a.date));
+    if (!fbSame(next, shared())) apply(JSON.parse(JSON.stringify(next)));
+    const rev = remote && fbSame(next, remote) ? meta.rev : await upload(next, meta?.rev || null);
+    await idb('readwrite', s => s.put({ rev, data: next }, user.uid));
+    meta = { ...meta, rev };
+    setStatus('Synchronizováno ' + new Date().toLocaleTimeString('cs-CZ'));
+  } catch (e) {
+    if (e.message === 'conflict') again = true;
+    else { console.warn(e); setStatus(navigator.onLine ? 'Chyba: ' + (e.code || e.message) : 'Offline, odešle se po připojení'); }
+  } finally {
+    busy = false;
+    if (again) { again = false; schedule(); }
+  }
+}
+const schedule = () => { clearTimeout(timer); timer = setTimeout(sync, 2500); };
+const baseSave = saveState;
+saveState = () => { baseSave(); if (user) schedule(); };
+addEventListener('online', schedule);
+document.addEventListener('visibilitychange', () => { if (user) sync(); });
+
+function askFirst() {
+  setStatus('Čeká na tvoji volbu');
+  openModal(`<h3 class="text-base font-extrabold mb-2">V cloudu už jsou data</h3><p class="text-xs text-slate-400 mb-3">Co s daty v tomto zařízení? Před volbou si raději stáhni zálohu.</p>
+    <button onclick="fbFirst('cloud')" class="w-full mb-2 py-3 rounded-xl bg-blue-500 text-xs font-bold">Stáhnout z cloudu (přepíše toto zařízení)</button>
+    <button onclick="fbFirst('merge')" class="w-full py-3 rounded-xl bg-slate-800 text-xs font-bold">Sloučit obojí</button>`);
+}
+window.fbFirst = mode => { closeModal(); setTimeout(() => sync(mode), 100); };
+
+const load = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('Nelze načíst Firebase')); document.head.append(s); });
+async function init() {
+  const c = config(); if (!c || db) return;
+  try {
+    setStatus('Připojuji…');
+    for (const m of ['app', 'auth', 'firestore']) await load(`https://www.gstatic.com/firebasejs/${VER}/firebase-${m}-compat.js`);
+    firebase.initializeApp(c);
+    auth = firebase.auth(); db = firebase.firestore();
+    auth.onAuthStateChanged(u => {
+      user = u; unsub?.();
+      if (u) unsub = ref().onSnapshot(s => { if (s.data() && s.data().rev !== meta?.rev && !s.metadata.hasPendingWrites) schedule(); }, e => setStatus('Chyba: ' + e.code));
+      setStatus(u ? 'Přihlášen' : 'Odhlášen');
+      if (u) sync();
+      if (state.activeTab === 'me') render();
+    });
+  } catch (e) { setStatus(e.message); }
+}
+window.fbSaveConfig = () => {
+  const t = document.getElementById('fb-cfg').value, c = {};
+  ['apiKey', 'authDomain', 'projectId', 'appId'].forEach(k => c[k] = t.match(new RegExp(k + `["']?\\s*:\\s*["']([^"']+)`))?.[1]);
+  if (Object.values(c).some(v => !v)) return showToast('Vlož celý blok firebaseConfig', true);
+  localStorage.setItem(CFG, JSON.stringify(c)); render(); init();
+};
+window.fbLogin = async create => {
+  if (!auth) return showToast('Firebase se ještě nepřipojil', true);
+  const mail = document.getElementById('fb-mail').value.trim(), pass = document.getElementById('fb-pass').value;
+  try { await (create ? auth.createUserWithEmailAndPassword(mail, pass) : auth.signInWithEmailAndPassword(mail, pass)); }
+  catch (e) { showToast('Přihlášení selhalo: ' + (e.code || e.message), true); }
+};
+window.fbLogout = () => auth.signOut();
+window.fbForget = () => { localStorage.removeItem(CFG); location.reload(); };
+window.fbSync = () => sync();
+const baseReset = openResetConfirm;
+openResetConfirm = () => user ? showToast('Před resetem se odhlaš ze synchronizace, jinak se smažou data i v cloudu', true) : baseReset();
+
+function card() {
+  const f = 'w-full bg-[#0b1120] border border-[#1e293b] rounded-xl px-3 py-2 text-xs text-white', b = 'w-full py-2.5 rounded-xl text-xs font-bold ';
+  const body = !config()
+    ? `<textarea id="fb-cfg" rows="6" placeholder="Sem vlož firebaseConfig z konzole Firebase" class="${f}"></textarea><button onclick="fbSaveConfig()" class="${b}bg-blue-500">Uložit a připojit</button>`
+    : user ? `<p class="text-xs">${String(user.email).replace(/[<>&"]/g, '')}</p><button onclick="fbSync()" class="${b}bg-blue-500">Synchronizovat teď</button><button onclick="fbLogout()" class="${b}bg-slate-800">Odhlásit</button>`
+    : `<input id="fb-mail" type="email" placeholder="E-mail" class="${f}"><input id="fb-pass" type="password" placeholder="Heslo (alespoň 6 znaků)" class="${f}"><button onclick="fbLogin(false)" class="${b}bg-blue-500">Přihlásit</button><button onclick="fbLogin(true)" class="${b}bg-slate-800">Vytvořit účet</button><button onclick="fbForget()" class="text-[11px] text-slate-500">Změnit nastavení Firebase</button>`;
+  return `<section class="p-4 rounded-3xl bg-[#111827] border border-[#1e293b] space-y-2"><h2 class="text-sm font-extrabold">☁️ Synchronizace</h2><p id="fb-status" class="text-[11px] text-blue-300">${status}</p>${body}</section>`;
+}
+const baseMe = renderMeTab;
+renderMeTab = () => baseMe() + (state.meSubTab === 'backup' ? card() : '');
+const baseRender = render;
+render = () => { baseRender(); document.getElementById('main-content').dataset.tab = state.activeTab; };
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') return closeModal();
+  if (e.ctrlKey || e.metaKey || e.altKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) || !document.getElementById('modal-root').classList.contains('hidden')) return;
+  const tab = ['dashboard', 'workout', 'nutrition', 'cardio', 'me'][e.key - 1];
+  if (tab) switchTab(tab);
+});
+init();
+})();
+</script>
 </body>
 </html>
